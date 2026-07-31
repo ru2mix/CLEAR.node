@@ -4,7 +4,12 @@ import asyncio
 audit_lock = asyncio.Lock()
 
 def get_user_id(user: dict):
-    if user.get("is_local_token"): return user.get("email")
+    if user.get("is_local_token"):
+        token_id = user.get("id") or user.get("sub") or user.get("token_id")
+        if token_id and not str(token_id).startswith("local_token_"):
+            return f"local_token_{token_id}"
+        return token_id or "UnknownToken"
+
     uname = user.get("username", "").strip()
     if uname: return uname
     email = user.get("email", "").strip()

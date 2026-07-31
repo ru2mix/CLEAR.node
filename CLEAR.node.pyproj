@@ -33,6 +33,7 @@
     <Compile Include="routers\admin_system.py" />
     <Compile Include="routers\admin_users.py" />
     <Compile Include="routers\sync.py" />
+    <Compile Include="tasks.py" />
     <Compile Include="utils.py" />
     <Compile Include="ws_router.py" />
   </ItemGroup>
