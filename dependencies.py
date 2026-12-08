@@ -45,7 +45,7 @@ async def verify_user(authorization: str = Header(...), db: aiosqlite.Connection
         try:
             custom_headers = {
                 "Authorization": authorization,
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                "User-Agent": "CLEAR-Node/1.0",
                 "Accept": "application/json"
             }
             async with httpx.AsyncClient() as client:
