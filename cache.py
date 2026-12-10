@@ -32,7 +32,6 @@ class TTLCache:
             self.cache.clear()
 
 
-auth_cache = TTLCache(ttl=3600)           
 rights_cache = TTLCache(ttl=300)         
 accessible_ids_cache = TTLCache(ttl=300) 
 groups_cache = TTLCache(ttl=300)        
