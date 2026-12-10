@@ -2,10 +2,10 @@
 import aiosqlite
 import secrets
 import hashlib
-from dependencies import increment_admin_revision
+from dependencies import get_default_group_id, increment_admin_revision
 from ws_router import manager
-from fastapi import APIRouter, Depends, Request
-from cache import auth_cache, tokens_cache, settings_cache, accessible_ids_cache, rights_cache, users_cache
+from fastapi import APIRouter, Depends, HTTPException, Request
+from cache import tokens_cache, settings_cache, accessible_ids_cache, rights_cache, users_cache
 from database import get_db
 from dependencies import require_manage_settings, require_read_log, require_superadmin
 from utils import log_event
@@ -53,10 +53,9 @@ async def create_token(req: LocalTokenReq, request: Request, user = Depends(requ
     token_user_id = f"local_token_{token_id}"
     await c.execute("INSERT INTO Users (Id, Username, Email, IsApproved) VALUES (?, ?, '', 1)", (token_user_id, f"Token: {req.description}"))
     
-    await c.execute("SELECT Value FROM ServerSettings WHERE Key = 'DefaultGroupId'")
-    def_grp = await c.fetchone()
-    if def_grp and def_grp[0]:
-        await c.execute("INSERT INTO UserGroups (UserId, GroupId) VALUES (?, ?)", (token_user_id, def_grp[0]))
+    default_group = await get_default_group_id(db)
+    if default_group:
+        await c.execute("INSERT INTO UserGroups (UserId, GroupId) VALUES (?, ?)", (token_user_id, default_group))
 
     await db.commit()
     new_admin_rev = await increment_admin_revision(db)
@@ -77,7 +76,6 @@ async def revoke_token(request: Request, token_id: str, user = Depends(require_m
     await manager.broadcast({"event": "admin_revision", "revision": new_admin_rev})
     await log_event(db, "Настройки", user, request.client.host, f"Отключен локальный токен: {token_id}")
     
-    auth_cache.clear()
     tokens_cache.clear()
     users_cache.clear()
     return {"status": "ok"}
@@ -92,7 +90,6 @@ async def restore_token(request: Request, token_id: str, user = Depends(require_
     new_admin_rev = await increment_admin_revision(db)
     await manager.broadcast({"event": "admin_revision", "revision": new_admin_rev})
 
-    auth_cache.clear()
     tokens_cache.clear()
     return {"status": "ok"}
 
@@ -113,6 +110,10 @@ async def get_settings(user = Depends(require_manage_settings), db: aiosqlite.Co
 @router.post("/settings")
 async def save_settings(settings: ServerSettingsReq, request: Request, user = Depends(require_manage_settings), db: aiosqlite.Connection = Depends(get_db)):
     c = await db.cursor()
+    await c.execute("BEGIN IMMEDIATE")
+    await c.execute("SELECT 1 FROM Groups WHERE Id = ? AND IsSuperAdmin = 1", (settings.default_group_id,))
+    if await c.fetchone():
+        raise HTTPException(400, "A superadmin group cannot be the default group")
     await c.execute("INSERT OR REPLACE INTO ServerSettings (Key, Value) VALUES ('AuditRetentionDays', ?)", (str(settings.audit_retention_days),))
     await c.execute("INSERT OR REPLACE INTO ServerSettings (Key, Value) VALUES ('DeletedRetentionDays', ?)", (str(settings.deleted_retention_days),))
     await c.execute("INSERT OR REPLACE INTO ServerSettings (Key, Value) VALUES ('DefaultGroupId', ?)", (settings.default_group_id,))

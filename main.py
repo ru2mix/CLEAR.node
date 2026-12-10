@@ -1,8 +1,10 @@
 import os
 import asyncio
 import uvicorn
+import httpx
 from fastapi import FastAPI
 from contextlib import asynccontextmanager
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 
 import logger
 from database import init_db
@@ -14,15 +16,19 @@ from tasks import background_cleanup_task
 async def lifespan(app: FastAPI):
     await init_db()
 
-    cleanup_task = asyncio.create_task(background_cleanup_task())
+    cookies = CookieJar(policy=DefaultCookiePolicy(allowed_domains=[]))
+    async with httpx.AsyncClient(timeout=5.0, cookies=cookies) as auth_client:
+        app.state.auth_client = auth_client
+        cleanup_task = asyncio.create_task(background_cleanup_task())
+        try:
+            yield
+        finally:
+            cleanup_task.cancel()
+            try:
+                await cleanup_task
+            except asyncio.CancelledError:
+                pass
 
-    yield
-
-    cleanup_task.cancel()
-    try:
-        await cleanup_task
-    except asyncio.CancelledError:
-        pass
 
 app = FastAPI(title="CLEAR.node", lifespan=lifespan)
 

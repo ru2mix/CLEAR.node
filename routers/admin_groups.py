@@ -1,11 +1,10 @@
 
 import aiosqlite
-from dependencies import increment_admin_revision
+from dependencies import guard_superadmin_change, increment_admin_revision, require_manage_roles
 from ws_router import manager
-from fastapi import APIRouter, Depends, Request, HTTPException
+from fastapi import APIRouter, Depends, Request
 from cache import groups_cache, rights_cache, accessible_ids_cache
 from database import get_db
-from dependencies import require_manage_roles
 from utils import log_event
 from models import GroupCreate, PermissionSetReq, InviteReq, GroupUsersReq
 
@@ -29,18 +28,7 @@ async def get_groups(user = Depends(require_manage_roles), db: aiosqlite.Connect
 @router.post("/groups")
 async def create_group(g: GroupCreate, request: Request, user = Depends(require_manage_roles), db: aiosqlite.Connection = Depends(get_db)):
     c = await db.cursor()
-    from utils import get_user_id
-    await c.execute("""SELECT 1 FROM Groups g JOIN UserGroups ug ON g.Id = ug.GroupId 
-                 WHERE ug.UserId = ? AND g.IsDeleted = 0 AND g.IsSuperAdmin = 1""", (get_user_id(user),))
-    caller_is_super = await c.fetchone() is not None
-
-    if g.is_superadmin and not caller_is_super:
-        raise HTTPException(403, "Только Супер-Администратор может создавать такие группы.")
-        
-    await c.execute("SELECT IsSuperAdmin FROM Groups WHERE Id = ?", (g.id,))
-    existing = await c.fetchone()
-    if existing and existing[0] == 1 and not caller_is_super:
-        raise HTTPException(403, "Вы не можете изменять группу Супер-Администратора.")
+    await guard_superadmin_change(user, db, group_id=g.id, grant_superadmin=g.is_superadmin)
     await c.execute("""INSERT OR REPLACE INTO Groups (Id, Name, IsSuperAdmin, CanManageUsers, CanSaveLocal, CanAdd, CanEdit, CanDelete, IsHidden, IsDeleted, CanReadLog, CanManageRoles, CanManageSettings) 
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", 
               (g.id, g.name, int(g.is_superadmin), int(g.can_manage_users), int(g.can_save_local), int(g.can_add), int(g.can_edit), int(g.can_delete), 
@@ -58,6 +46,7 @@ async def create_group(g: GroupCreate, request: Request, user = Depends(require_
 
 @router.delete("/groups/{group_id}")
 async def delete_group(group_id: str, request: Request, user = Depends(require_manage_roles), db: aiosqlite.Connection = Depends(get_db)):
+    await guard_superadmin_change(user, db, group_id=group_id)
     c = await db.cursor()
     await c.execute("SELECT Name FROM Groups WHERE Id = ?", (group_id,))
     row = await c.fetchone()
@@ -76,6 +65,7 @@ async def delete_group(group_id: str, request: Request, user = Depends(require_m
 
 @router.delete("/groups/{group_id}/permissions")
 async def clear_group_permissions(group_id: str, request: Request, user = Depends(require_manage_roles), db: aiosqlite.Connection = Depends(get_db)):
+    await guard_superadmin_change(user, db, group_id=group_id)
     c = await db.cursor()
     await c.execute("UPDATE DbVersion SET Revision = Revision + 1")
     await c.execute("SELECT Revision FROM DbVersion LIMIT 1")
@@ -112,6 +102,7 @@ async def get_permissions(user = Depends(require_manage_roles), db: aiosqlite.Co
 
 @router.post("/permissions")
 async def set_permission(perm: PermissionSetReq, request: Request, user = Depends(require_manage_roles), db: aiosqlite.Connection = Depends(get_db)):
+    await guard_superadmin_change(user, db, group_id=perm.group_id)
     c = await db.cursor()
     acc_level = normalize_access_level(perm.access_level)
     await c.execute("SELECT AccessLevel FROM EntityPermissions WHERE EntityId = ? AND GroupId = ?", (perm.entity_id, perm.group_id))
@@ -152,6 +143,7 @@ async def save_group_permissions_bulk(
     user = Depends(require_manage_roles),
     db: aiosqlite.Connection = Depends(get_db)
 ):
+    await guard_superadmin_change(user, db, group_id=group_id)
     c = await db.cursor()
 
     await c.execute("SELECT EntityId FROM EntityPermissions WHERE GroupId = ?", (group_id,))
@@ -202,6 +194,7 @@ async def save_group_permissions_bulk(
 
 @router.post("/invite")
 async def invite_user(req: InviteReq, request: Request, user = Depends(require_manage_roles), db: aiosqlite.Connection = Depends(get_db)):
+    await guard_superadmin_change(user, db, group_id=req.group_id)
     c = await db.cursor()
     await c.execute("INSERT OR IGNORE INTO UserGroups (UserId, GroupId) VALUES (?, ?)", (req.user_id, req.group_id))
 
@@ -227,6 +220,7 @@ async def get_group_users(group_id: str, user = Depends(require_manage_roles), d
 
 @router.post("/groups/{group_id}/users")
 async def set_group_users(group_id: str, req: GroupUsersReq, request: Request, user = Depends(require_manage_roles), db: aiosqlite.Connection = Depends(get_db)):
+    await guard_superadmin_change(user, db, group_id=group_id)
     c = await db.cursor()
     await c.execute("DELETE FROM UserGroups WHERE GroupId = ?", (group_id,))
     for uid in req.user_ids: 

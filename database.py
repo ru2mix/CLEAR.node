@@ -5,8 +5,12 @@ import shutil
 from pathlib import Path
 from config import DB_PATH
 
+def connect_db():
+    return aiosqlite.connect(DB_PATH, timeout=15.0)
+
+
 async def get_db():
-    async with aiosqlite.connect(DB_PATH, timeout=15.0) as conn:
+    async with connect_db() as conn:
         yield conn
 
 async def init_db():

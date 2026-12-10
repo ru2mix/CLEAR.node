@@ -1,8 +1,8 @@
 import aiosqlite
-from dependencies import increment_admin_revision, require_manage_users, require_manage_roles
+from dependencies import get_default_group_id, guard_superadmin_change, increment_admin_revision, require_manage_users, require_manage_roles
 from ws_router import manager
 from fastapi import APIRouter, Depends, Request, HTTPException
-from cache import auth_cache, rights_cache, accessible_ids_cache, users_cache, pending_cache, groups_cache
+from cache import rights_cache, accessible_ids_cache, users_cache, pending_cache, groups_cache
 from database import get_db
 from utils import log_event, get_user_id
 from models import UserGroupUpdate
@@ -73,13 +73,13 @@ async def get_pending_users(user = Depends(require_manage_users), db: aiosqlite.
 
 @router.post("/pending_users/{target_user_id}/approve")
 async def approve_user(target_user_id: str, request: Request, user = Depends(require_manage_users), db: aiosqlite.Connection = Depends(get_db)):
+    await guard_superadmin_change(user, db, target_user_id=target_user_id)
     c = await db.cursor()
     await c.execute("UPDATE Users SET IsApproved = 1, IsActive = 1 WHERE Id = ?", (target_user_id,))
     
-    await c.execute("SELECT Value FROM ServerSettings WHERE Key = 'DefaultGroupId'")
-    def_grp = await c.fetchone()
-    if def_grp and def_grp[0]:
-        await c.execute("INSERT OR IGNORE INTO UserGroups (UserId, GroupId) VALUES (?, ?)", (target_user_id, def_grp[0]))
+    default_group = await get_default_group_id(db)
+    if default_group:
+        await c.execute("INSERT OR IGNORE INTO UserGroups (UserId, GroupId) VALUES (?, ?)", (target_user_id, default_group))
     await db.commit()
     
     new_admin_rev = await increment_admin_revision(db)
@@ -87,7 +87,6 @@ async def approve_user(target_user_id: str, request: Request, user = Depends(req
 
     await log_event(db, "Изменение прав", user, request.client.host, f"Одобрена заявка пользователя {target_user_id}")
     
-    auth_cache.clear()
     rights_cache.clear()
     accessible_ids_cache.clear()
     pending_cache.clear()
@@ -96,6 +95,7 @@ async def approve_user(target_user_id: str, request: Request, user = Depends(req
 
 @router.delete("/pending_users/{target_user_id}")
 async def reject_user(target_user_id: str, request: Request, user = Depends(require_manage_users), db: aiosqlite.Connection = Depends(get_db)):
+    await guard_superadmin_change(user, db, target_user_id=target_user_id)
     c = await db.cursor()
     await c.execute("UPDATE Users SET IsActive = 0 WHERE Id = ?", (target_user_id,))
     await db.commit()
@@ -103,7 +103,6 @@ async def reject_user(target_user_id: str, request: Request, user = Depends(requ
     new_admin_rev = await increment_admin_revision(db)
     await manager.broadcast({"event": "admin_revision", "revision": new_admin_rev})
 
-    auth_cache.clear()
     rights_cache.clear()
     accessible_ids_cache.clear()
     pending_cache.clear()
@@ -112,6 +111,7 @@ async def reject_user(target_user_id: str, request: Request, user = Depends(requ
 
 @router.post("/pending_users/{target_user_id}/restore")
 async def restore_pending_user(target_user_id: str, request: Request, user = Depends(require_manage_users), db: aiosqlite.Connection = Depends(get_db)):
+    await guard_superadmin_change(user, db, target_user_id=target_user_id)
     c = await db.cursor()
     await c.execute("UPDATE Users SET IsActive = 1 WHERE Id = ?", (target_user_id,))
     await db.commit()
@@ -119,7 +119,6 @@ async def restore_pending_user(target_user_id: str, request: Request, user = Dep
     new_admin_rev = await increment_admin_revision(db)
     await manager.broadcast({"event": "admin_revision", "revision": new_admin_rev})
 
-    auth_cache.clear()
     rights_cache.clear()
     accessible_ids_cache.clear()
     pending_cache.clear()
@@ -128,6 +127,7 @@ async def restore_pending_user(target_user_id: str, request: Request, user = Dep
 
 @router.put("/users/{target_user_id}/group")
 async def set_user_group(target_user_id: str, req: UserGroupUpdate, request: Request, user = Depends(require_manage_roles), db: aiosqlite.Connection = Depends(get_db)):
+    await guard_superadmin_change(user, db, target_user_id=target_user_id, group_id=req.group_id)
     c = await db.cursor()
     
     if not req.group_id:
@@ -147,11 +147,11 @@ async def set_user_group(target_user_id: str, req: UserGroupUpdate, request: Req
     rights_cache.clear()
     accessible_ids_cache.clear()
     users_cache.clear()
-    auth_cache.clear()
     return {"status": "ok"}
 
 @router.delete("/users/{target_user_id}")
 async def ban_user(target_user_id: str, request: Request, user = Depends(require_manage_users), db: aiosqlite.Connection = Depends(get_db)):
+    await guard_superadmin_change(user, db, target_user_id=target_user_id)
     c = await db.cursor()
 
     await c.execute("UPDATE Users SET IsActive = 0 WHERE Id = ?", (target_user_id,))
@@ -168,7 +168,6 @@ async def ban_user(target_user_id: str, request: Request, user = Depends(require
 
     await log_event(db, "Изменение прав", user, request.client.host, f"Учетная запись отключена: {target_user_id}")
     
-    auth_cache.clear()
     rights_cache.clear()
     accessible_ids_cache.clear()
     users_cache.clear()
@@ -177,6 +176,7 @@ async def ban_user(target_user_id: str, request: Request, user = Depends(require
 
 @router.post("/users/{target_user_id}/restore")
 async def restore_user(target_user_id: str, request: Request, user = Depends(require_manage_users), db: aiosqlite.Connection = Depends(get_db)):
+    await guard_superadmin_change(user, db, target_user_id=target_user_id)
     c = await db.cursor()
     await c.execute("UPDATE Users SET IsActive = 1 WHERE Id = ?", (target_user_id,))
     await db.commit()
@@ -186,7 +186,6 @@ async def restore_user(target_user_id: str, request: Request, user = Depends(req
 
     await log_event(db, "Изменение прав", user, request.client.host, f"Учетная запись восстановлена: {target_user_id}")
     
-    auth_cache.clear()
     rights_cache.clear()
     accessible_ids_cache.clear()
     users_cache.clear()
