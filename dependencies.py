@@ -21,26 +21,19 @@ async def verify_user(authorization: str = Header(...), db: aiosqlite.Connection
     if token.startswith("cl_"):
         token_hash = hashlib.sha256(token.encode()).hexdigest()
         c = await db.cursor()
-        await c.execute("SELECT Description, ExpiresAt, Id FROM LocalTokens WHERE TokenHash = ?", (token_hash,))
+        await c.execute("SELECT Description, ExpiresAt, Id, IsActive FROM LocalTokens WHERE TokenHash = ?", (token_hash,))
         row = await c.fetchone()
-        if not row: raise HTTPException(401, "Invalid or deleted local token")
-        
-        try:
-            await c.execute("SELECT IsActive FROM LocalTokens WHERE TokenHash = ?", (token_hash,))
-            act_row = await c.fetchone()
-            if act_row and act_row[0] is not None and not bool(act_row[0]):
-                raise HTTPException(403, "Token is disabled")
-        except HTTPException:
-            raise 
-        except Exception:
-            pass
-            
-        if row[1] and datetime.strptime(row[1], "%Y-%m-%d %H:%M:%S") < datetime.now():
+        if not row:
+            raise HTTPException(401, "Invalid or deleted local token")
+
+        description, expires_at, token_id, is_active = row
+        if is_active is not None and not is_active:
+            raise HTTPException(403, "Token is disabled")
+        if expires_at and datetime.strptime(expires_at, "%Y-%m-%d %H:%M:%S") < datetime.now():
             raise HTTPException(401, "Local token has expired")
-            
-        result = {"email": f"local_token_{row[2]}", "username": f"Token: {row[0]}", "is_local_token": True}
-        auth_cache.set(token, result)
-        return result
+
+        # Use the same ID as the local user created by the admin token endpoint.
+        return {"id": token_id, "email": f"local_token_{token_id}", "username": f"Token: {description}", "is_local_token": True}
     else:
         try:
             custom_headers = {
