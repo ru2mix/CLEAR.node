@@ -1,3 +1,5 @@
+import asyncio
+
 import aiosqlite
 import httpx
 import hashlib
@@ -10,6 +12,24 @@ from utils import get_user_id
 
 async def verify_user(connection: HTTPConnection, authorization: str = Header(...), db: aiosqlite.Connection = Depends(get_db)):
     return await verify_credentials(authorization, db, connection.app.state.auth_client)
+
+
+async def verify_user_for_rights(
+    connection: HTTPConnection, authorization: str = Header(...), db: aiosqlite.Connection = Depends(get_db)
+):
+    # CLEAR.bat 6.6.2.1 blocks further sync after any failed rights request.
+    # Retry a transient failure within its ten-second HTTP timeout.
+    for attempt in range(2):
+        try:
+            async with asyncio.timeout(3.5):
+                return await verify_user(connection, authorization, db)
+        except TimeoutError:
+            if attempt:
+                raise HTTPException(503, "Central auth server unavailable")
+        except HTTPException as error:
+            if error.status_code != 503 or attempt:
+                raise
+        await asyncio.sleep(0.2)
 
 
 async def verify_credentials(authorization: str, db: aiosqlite.Connection, auth_client: httpx.AsyncClient):
@@ -124,7 +144,7 @@ async def guard_superadmin_change(user, db, *, group_id=None, target_user_id=Non
     await db.execute("BEGIN IMMEDIATE")
     if grant_superadmin:
         await require_superadmin(user, db)
-        return
+        return True
     c = await db.execute("""
         SELECT 1 FROM Groups g
         WHERE g.IsSuperAdmin = 1 AND (
@@ -136,6 +156,24 @@ async def guard_superadmin_change(user, db, *, group_id=None, target_user_id=Non
     """, (group_id, target_user_id))
     if await c.fetchone():
         await require_superadmin(user, db)
+        return True
+    return False
+
+
+async def ensure_active_superadmin(db):
+    c = await db.execute("""
+        SELECT 1
+        FROM Users u
+        JOIN UserGroups ug ON ug.UserId = u.Id
+        JOIN Groups g ON g.Id = ug.GroupId
+        WHERE u.IsApproved = 1 AND COALESCE(u.IsActive, 1) = 1
+          AND substr(u.Id, 1, 12) != 'local_token_'
+          AND g.IsSuperAdmin = 1 AND g.IsDeleted = 0
+        LIMIT 1
+    """)
+    if not await c.fetchone():
+        await db.rollback()
+        raise HTTPException(409, "At least one active, approved superadmin must remain.")
 
 
 async def get_default_group_id(db):

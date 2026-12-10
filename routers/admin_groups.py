@@ -1,6 +1,6 @@
 
 import aiosqlite
-from dependencies import guard_superadmin_change, increment_admin_revision, require_manage_roles
+from dependencies import ensure_active_superadmin, guard_superadmin_change, increment_admin_revision, require_manage_roles
 from ws_router import manager
 from fastapi import APIRouter, Depends, Request
 from cache import groups_cache, rights_cache, accessible_ids_cache
@@ -28,12 +28,14 @@ async def get_groups(user = Depends(require_manage_roles), db: aiosqlite.Connect
 @router.post("/groups")
 async def create_group(g: GroupCreate, request: Request, user = Depends(require_manage_roles), db: aiosqlite.Connection = Depends(get_db)):
     c = await db.cursor()
-    await guard_superadmin_change(user, db, group_id=g.id, grant_superadmin=g.is_superadmin)
+    touches_superadmin = await guard_superadmin_change(user, db, group_id=g.id, grant_superadmin=g.is_superadmin)
     await c.execute("""INSERT OR REPLACE INTO Groups (Id, Name, IsSuperAdmin, CanManageUsers, CanSaveLocal, CanAdd, CanEdit, CanDelete, IsHidden, IsDeleted, CanReadLog, CanManageRoles, CanManageSettings) 
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", 
               (g.id, g.name, int(g.is_superadmin), int(g.can_manage_users), int(g.can_save_local), int(g.can_add), int(g.can_edit), int(g.can_delete), 
                int(g.is_hidden), int(g.is_deleted), int(g.can_read_log), int(g.can_manage_roles), int(g.can_manage_settings)))
 
+    if touches_superadmin:
+        await ensure_active_superadmin(db)
     await db.commit()
     new_admin_rev = await increment_admin_revision(db)
     await manager.broadcast({"event": "admin_revision", "revision": new_admin_rev})
@@ -46,13 +48,15 @@ async def create_group(g: GroupCreate, request: Request, user = Depends(require_
 
 @router.delete("/groups/{group_id}")
 async def delete_group(group_id: str, request: Request, user = Depends(require_manage_roles), db: aiosqlite.Connection = Depends(get_db)):
-    await guard_superadmin_change(user, db, group_id=group_id)
+    touches_superadmin = await guard_superadmin_change(user, db, group_id=group_id)
     c = await db.cursor()
     await c.execute("SELECT Name FROM Groups WHERE Id = ?", (group_id,))
     row = await c.fetchone()
     g_name = row[0] if row else "Unknown"
     await c.execute("UPDATE Groups SET IsDeleted = 1 WHERE Id = ?", (group_id,))
 
+    if touches_superadmin:
+        await ensure_active_superadmin(db)
     await db.commit()
     new_admin_rev = await increment_admin_revision(db)
     await manager.broadcast({"event": "admin_revision", "revision": new_admin_rev})
@@ -220,11 +224,13 @@ async def get_group_users(group_id: str, user = Depends(require_manage_roles), d
 
 @router.post("/groups/{group_id}/users")
 async def set_group_users(group_id: str, req: GroupUsersReq, request: Request, user = Depends(require_manage_roles), db: aiosqlite.Connection = Depends(get_db)):
-    await guard_superadmin_change(user, db, group_id=group_id)
+    touches_superadmin = await guard_superadmin_change(user, db, group_id=group_id)
     c = await db.cursor()
     await c.execute("DELETE FROM UserGroups WHERE GroupId = ?", (group_id,))
     for uid in req.user_ids: 
         await c.execute("INSERT INTO UserGroups (UserId, GroupId) VALUES (?, ?)", (uid, group_id))
+    if touches_superadmin:
+        await ensure_active_superadmin(db)
     await db.commit()
     new_admin_rev = await increment_admin_revision(db)
     await manager.broadcast({"event": "admin_revision", "revision": new_admin_rev})

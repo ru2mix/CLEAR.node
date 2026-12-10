@@ -194,32 +194,36 @@ class SyncTests(NodeTestCase):
         result = self.push(self.editor, self.item("child", "parent", encrypted_data="changed"))
         self.assertEqual(result["conflicts"], ["child"])
 
-    def test_mixed_push_keeps_new_items_and_reports_stale_revisions(self):
+    def test_stale_revision_rejects_the_whole_batch_without_deletion_ids(self):
         original = self.push(self.admin, self.item("shared"))["new_revision"]
         latest = self.push(self.admin, self.item("shared", base_revision=original, encrypted_data="latest"))["new_revision"]
-        stale = self.push(self.admin, self.item("shared", base_revision=original, encrypted_data="stale"))
-        self.assertEqual(stale["conflicts"], ["shared"])
-        self.assertEqual(stale["new_revision"], latest)
-
-        result = self.push(self.admin, self.item("shared", base_revision=original), self.item("new"))
-        self.assertEqual(result["conflicts"], ["shared"])
-        self.assertEqual(result["new_revision"], latest + 1)
+        response = self.client.post("/sync/push", headers=self.admin, json={"entities": [
+            self.item("new"), self.item("shared", base_revision=original, encrypted_data="stale"),
+        ]})
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(response.json(), {
+            "detail": {"code": "stale_revision", "id": "shared", "current_revision": latest},
+        })
         entries = self.entries()
         self.assertEqual(entries["shared"]["encrypted_data"], "latest")
         self.assertEqual(entries["shared"]["revision"], latest)
-        self.assertEqual(entries["new"]["revision"], latest + 1)
-        self.assertEqual(self.push(self.admin, self.item("shared", base_revision=0))["conflicts"], [])
+        self.assertNotIn("new", entries)
+        self.assertEqual(self.push(self.admin, self.item("shared", base_revision=0))["new_revision"], latest + 1)
 
     def test_concurrent_updates_from_the_same_revision_have_one_winner(self):
         original = self.push(self.admin, self.item("shared"))["new_revision"]
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            writes = [pool.submit(self.push, self.admin, self.item("shared", base_revision=original, encrypted_data=data))
-                      for data in ("first", "second")]
-            results = [write.result() for write in writes]
+        def write(data):
+            return self.client.post("/sync/push", headers=self.admin, json={
+                "entities": [self.item("shared", base_revision=original, encrypted_data=data)],
+            })
 
-        self.assertCountEqual([result["conflicts"] for result in results], [[], ["shared"]])
-        self.assertEqual([result["new_revision"] for result in results], [original + 1, original + 1])
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(write, ("first", "second")))
+
+        accepted, rejected = sorted(responses, key=lambda response: response.status_code)
+        self.assertEqual(self.ok(accepted), {"status": "ok", "new_revision": original + 1, "conflicts": []})
+        self.assertEqual(rejected.status_code, 409, rejected.text)
 
     def delegate_roles(self):
         self.enable_editor()
@@ -252,6 +256,28 @@ class SyncTests(NodeTestCase):
         self.assertFalse(self.ok(self.client.get("/sync/my_rights", headers=self.editor))["is_superadmin"])
         self.ok(self.client.post("/admin/groups/admin_group/users", headers=self.admin,
                                  json={"user_ids": ["admin", "editor"]}))
+        self.assertTrue(self.ok(self.client.get("/sync/my_rights", headers=self.editor))["is_superadmin"])
+
+    def test_cannot_remove_the_last_active_approved_superadmin(self):
+        self.ok(self.client.get("/sync/my_rights", headers=self.admin))
+        self.enable_editor()
+        protected = [
+            ("POST", "/admin/groups/admin_group/users", {"user_ids": []}),
+            ("POST", "/admin/groups/admin_group/users", {"user_ids": ["unknown-user"]}),
+            ("POST", "/admin/groups", {"id": "admin_group", "name": "Replace"}),
+            ("DELETE", "/admin/groups/admin_group", None),
+            ("PUT", "/admin/users/admin/group", {"group_id": "user_group"}),
+            ("DELETE", "/admin/users/admin", None),
+            ("DELETE", "/admin/pending_users/admin", None),
+        ]
+        for method, path, body in protected:
+            with self.subTest(method=method, path=path, body=body):
+                response = self.client.request(method, path, headers=self.admin, json=body)
+                self.assertEqual(response.status_code, 409, response.text)
+                self.assertEqual(self.ok(self.client.get("/admin/groups/admin_group/users", headers=self.admin)),
+                                 ["admin"])
+
+        self.ok(self.client.post("/admin/groups/admin_group/users", headers=self.admin, json={"user_ids": ["editor"]}))
         self.assertTrue(self.ok(self.client.get("/sync/my_rights", headers=self.editor))["is_superadmin"])
 
     def test_default_group_cannot_grant_superadmin_even_with_legacy_settings(self):
@@ -395,6 +421,25 @@ class SyncTests(NodeTestCase):
         self.assertEqual(error.exception.status_code, 503)
         self.central_auth.outages.clear()
         self.ok(self.client.get("/sync/revision", headers=self.admin))
+
+    def test_rights_retry_recovers_from_a_transient_auth_outage(self):
+        healthy = httpx.Response(200, json={"username": "admin", "email": "admin@example.invalid"})
+        for failure in (httpx.ConnectError("unavailable"), httpx.Response(503)):
+            with self.subTest(failure=failure), patch.object(
+                self.central_auth, "get", new_callable=AsyncMock, side_effect=[failure, healthy]
+            ) as verify:
+                rights = self.ok(self.client.get("/sync/my_rights", headers=self.admin))
+                self.assertTrue(rights["is_superadmin"])
+                self.assertEqual(verify.await_count, 2)
+
+    def test_rights_retry_never_accepts_an_unverified_session(self):
+        for status, expected, attempts in ((401, 401, 1), (503, 503, 2)):
+            with self.subTest(status=status), patch.object(
+                self.central_auth, "get", new_callable=AsyncMock, return_value=httpx.Response(status)
+            ) as verify:
+                response = self.client.get("/sync/my_rights", headers=self.admin)
+                self.assertEqual(response.status_code, expected, response.text)
+                self.assertEqual(verify.await_count, attempts)
 
     def test_websocket_outage_requests_a_retry_without_rejecting_the_token(self):
         self.enable_editor()

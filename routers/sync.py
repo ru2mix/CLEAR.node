@@ -6,7 +6,7 @@ from ws_router import manager
 from cache import workspace_key_cache, rights_cache, accessible_ids_cache
 from fastapi import APIRouter, Depends, HTTPException, Request
 from database import get_db
-from dependencies import verify_user
+from dependencies import verify_user, verify_user_for_rights
 from utils import get_user_id, log_event
 from models import SyncRequest
 from datetime import datetime
@@ -40,7 +40,7 @@ async def get_workspace_key(user = Depends(verify_user), db: aiosqlite.Connectio
     return result
 
 @router.get("/my_rights")
-async def get_my_rights(user = Depends(verify_user), db: aiosqlite.Connection = Depends(get_db)):
+async def get_my_rights(user = Depends(verify_user_for_rights), db: aiosqlite.Connection = Depends(get_db)):
     user_id = get_user_id(user)
     
     cached_rights = rights_cache.get(user_id)
@@ -344,8 +344,13 @@ async def push_data(req: SyncRequest, request: Request, user = Depends(verify_us
 
                 # Legacy clients send zero or omit base_revision for unversioned writes.
                 if item.base_revision and item.base_revision != old_revision:
-                    conflicts[index] = item.id
-                    continue
+                    # CLEAR.bat treats IDs in a successful response as instructions to
+                    # delete local records. Reject this batch and retain pending edits.
+                    raise HTTPException(409, detail={
+                        "code": "stale_revision",
+                        "id": item.id,
+                        "current_revision": old_revision,
+                    })
 
                 folder_id = item.folder_id or 'root'
                 if item.id == 'root':
