@@ -98,4 +98,6 @@ async def init_db():
         except:
             pass
         # ---------------------------------------------------
+        # Older wipes omitted DeletedAt. Start retention on upgrade for those rows.
+        await c.execute("UPDATE Entities SET DeletedAt = datetime('now', 'localtime') WHERE Deleted = 1 AND DeletedAt IS NULL")
         await conn.commit()

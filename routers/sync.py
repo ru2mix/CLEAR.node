@@ -1,5 +1,6 @@
 import aiosqlite
 import asyncio
+import os
 from collections import defaultdict, deque
 from ws_router import manager
 from cache import workspace_key_cache, rights_cache, accessible_ids_cache
@@ -49,42 +50,34 @@ async def get_my_rights(user = Depends(verify_user), db: aiosqlite.Connection = 
     username = user.get("username", "Unknown")
     email = user.get("email", "")
 
-    await c.execute("SELECT IsApproved FROM Users WHERE Id = ?", (user_id,))
+    # Serialize the empty-database check with the first admin assignment.
+    await c.execute("BEGIN IMMEDIATE")
+    await c.execute("SELECT IsApproved, IsActive FROM Users WHERE Id = ?", (user_id,))
     user_row = await c.fetchone()
 
     if not user_row:
-        await c.execute("SELECT COUNT(*) FROM Users")
-        total_users_row = await c.fetchone()
-        total_users = total_users_row[0]
-        
-        await c.execute("SELECT COUNT(*) FROM UserGroups WHERE UserId = ?", (user_id,))
-        is_invited_row = await c.fetchone()
-        is_invited = is_invited_row[0] > 0
-
-        if total_users == 0:
-            await c.execute("INSERT INTO Users (Id, Username, Email, IsApproved) VALUES (?, ?, ?, 1)", (user_id, username, email))
+        await c.execute("SELECT 1 FROM Users LIMIT 1")
+        if not await c.fetchone():
+            bootstrap_user = os.getenv("CLEAR_NODE_BOOTSTRAP_USER", "").strip()
+            if not bootstrap_user or user_id != bootstrap_user or user.get("is_local_token"):
+                await db.rollback()
+                raise HTTPException(403, "The configured first admin must sign in before this node can be used")
+            await c.execute("INSERT INTO Users (Id, Username, Email, IsApproved) VALUES (?, ?, ?, 1)",
+                            (user_id, username, email))
             await c.execute("INSERT INTO UserGroups (UserId, GroupId) VALUES (?, 'admin_group')", (user_id,))
             is_approved = True
-        elif is_invited:
-            await c.execute("INSERT INTO Users (Id, Username, Email, IsApproved) VALUES (?, ?, ?, 1)", (user_id, username, email))
-            is_approved = True
         else:
-            await c.execute("INSERT INTO Users (Id, Username, Email, IsApproved) VALUES (?, ?, ?, 0)", (user_id, username, email))
-            is_approved = False
-        await db.commit()
+            await c.execute("SELECT 1 FROM UserGroups WHERE UserId = ? LIMIT 1", (user_id,))
+            is_approved = await c.fetchone() is not None
+            await c.execute("INSERT INTO Users (Id, Username, Email, IsApproved) VALUES (?, ?, ?, ?)",
+                            (user_id, username, email, is_approved))
     else:
         is_approved = bool(user_row[0])
-        try:
-            await c.execute("SELECT IsActive FROM Users WHERE Id = ?", (user_id,))
-            act_row = await c.fetchone()
-            if act_row and act_row[0] is not None and not bool(act_row[0]):
-                raise HTTPException(403, "Account disabled by administrator")
-        except HTTPException:
-            raise
-        except Exception:
-            pass
-        await c.execute("UPDATE Users SET LastConnect = datetime('now', 'localtime'), Username = ?, Email = ? WHERE Id = ?", (username, email, user_id))
-        await db.commit()
+        if user_row[1] is not None and not user_row[1]:
+            raise HTTPException(403, "Account disabled by administrator")
+        await c.execute("UPDATE Users SET LastConnect = datetime('now', 'localtime'), Username = ?, Email = ? WHERE Id = ?",
+                        (username, email, user_id))
+    await db.commit()
 
     r = { "is_superadmin": False, "can_add": False, "can_edit": False, "can_delete": False, "can_save_local": False, "can_manage_users": False, "can_read_log": False, "can_manage_roles": False, "can_manage_settings": False, "is_pending": not is_approved, "folders": {} }
     
@@ -113,7 +106,7 @@ async def get_my_rights(user = Depends(verify_user), db: aiosqlite.Connection = 
                 CASE WHEN EXISTS (SELECT 1 FROM EntityPermissions WHERE EntityId = e.Id) THEN 1 ELSE 0 END AS HasRestrict,
                 COALESCE((SELECT ep.AccessLevel FROM EntityPermissions ep JOIN UserGroups ug ON ep.GroupId = ug.GroupId JOIN Groups g ON g.Id = ug.GroupId WHERE ep.EntityId = e.Id AND ug.UserId = ? AND g.IsDeleted = 0 ORDER BY CASE ep.AccessLevel WHEN 'Нет доступа' THEN 1 WHEN 'none' THEN 1 WHEN 'Чтение / Запись' THEN 2 WHEN 'write' THEN 2 WHEN 'Чтение' THEN 3 WHEN 'read' THEN 3 END LIMIT 1), 'inherited') AS DirectAccess
             FROM Entities e
-            WHERE e.FolderId = '' OR e.FolderId IS NULL OR NOT EXISTS (SELECT 1 FROM Entities p WHERE p.Id = e.FolderId)
+            WHERE e.FolderId = '' OR e.FolderId IS NULL
 
             UNION ALL
 
@@ -178,7 +171,7 @@ async def get_accessible_ids(user = Depends(verify_user), db: aiosqlite.Connecti
                     ELSE 0 
                 END AS HasAccess
             FROM Entities e
-            WHERE e.FolderId = '' OR e.FolderId IS NULL OR NOT EXISTS (SELECT 1 FROM Entities p WHERE p.Id = e.FolderId)
+            WHERE e.FolderId = '' OR e.FolderId IS NULL
 
             UNION ALL
 
@@ -234,7 +227,7 @@ async def pull_data(since_revision: int = 0, request: Request = None, user = Dep
                     ELSE 0 
                 END AS HasAccess
             FROM Entities e
-            WHERE e.FolderId = '' OR e.FolderId IS NULL OR NOT EXISTS (SELECT 1 FROM Entities p WHERE p.Id = e.FolderId)
+            WHERE e.FolderId = '' OR e.FolderId IS NULL
 
             UNION ALL
 
@@ -262,7 +255,7 @@ async def pull_data(since_revision: int = 0, request: Request = None, user = Dep
     rows = await c.fetchall()
     return [{"id": r[0], "encrypted_data": r[1], "deleted": bool(r[2]), "revision": r[3]} for r in rows]
 
-async def can_write_entity(c, user_id, entity_id, moving_id=None):
+async def can_write_entity(c, user_id, entity_id, moving_id=None, *, enforce_acl=True):
     await c.execute("""
         WITH RECURSIVE Ancestors(Id) AS (
             SELECT ?
@@ -270,7 +263,7 @@ async def can_write_entity(c, user_id, entity_id, moving_id=None):
             SELECT e.FolderId FROM Entities e JOIN Ancestors a ON a.Id = e.Id
             WHERE e.FolderId IS NOT NULL AND e.FolderId <> ''
         )
-        SELECT a.Id, e.FolderId,
+        SELECT a.Id, e.FolderId, e.Id IS NOT NULL,
             EXISTS (SELECT 1 FROM EntityPermissions WHERE EntityId = a.Id),
             (SELECT MIN(CASE ep.AccessLevel
                 WHEN 'none' THEN 0 WHEN 'Нет доступа' THEN 0
@@ -286,13 +279,27 @@ async def can_write_entity(c, user_id, entity_id, moving_id=None):
     if moving_id in ancestors:
         return False
 
-    # A direct rule takes precedence. Without one, inherit the ancestor's rule.
+    # Resolve the closest rule, but validate the entire chain before allowing a write.
+    initial_id = entity_id
     restricted = False
-    while entity_id in ancestors:
-        entity_id, has_rules, access = ancestors.pop(entity_id)
-        if access is not None:
-            return access == 1
+    effective_access = None
+    while True:
+        if entity_id not in ancestors:
+            return False
+        parent_id, exists, has_rules, access = ancestors.pop(entity_id)
+        if not exists and entity_id != initial_id:
+            return False
         restricted = restricted or has_rules
+        if effective_access is None:
+            effective_access = access
+        if not parent_id:
+            break
+        entity_id = parent_id
+
+    if not enforce_acl:
+        return True
+    if effective_access is not None:
+        return effective_access == 1
     return not restricted
 
 
@@ -357,15 +364,15 @@ async def push_data(req: SyncRequest, request: Request, user = Depends(verify_us
                         conflicts[index] = item.id
                         continue
 
-                    if folder_id and (not entry or folder_id != old_folder):
-                        await c.execute("SELECT 1 FROM Entities WHERE Id = ?", (folder_id,))
-                        if not await c.fetchone():
-                            # A folder can arrive after its children in the same push.
-                            waiting_for_parent[folder_id].append((index, item))
-                            continue
-                        if not await can_write_entity(c, user_id, folder_id, moving_id=item.id):
-                            conflicts[index] = item.id
-                            continue
+                if folder_id and (not entry or folder_id != old_folder):
+                    await c.execute("SELECT 1 FROM Entities WHERE Id = ?", (folder_id,))
+                    if not await c.fetchone():
+                        # A folder can arrive after its children in the same push.
+                        waiting_for_parent[folder_id].append((index, item))
+                        continue
+                    if not await can_write_entity(c, user_id, folder_id, moving_id=item.id, enforce_acl=not is_super):
+                        conflicts[index] = item.id
+                        continue
 
                 deleted_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S") if item.deleted else None
                 if entry:
@@ -385,6 +392,9 @@ async def push_data(req: SyncRequest, request: Request, user = Depends(verify_us
 
             if processed_count:
                 await c.execute("UPDATE DbVersion SET Revision = ?", (new_rev,))
+                await log_event(db, "Data change", user, request.client.host,
+                                f"Successfully processed {processed_count} out of {len(req.entities)} objects.",
+                                commit=False)
                 await db.commit()
             else:
                 await db.rollback()
@@ -401,7 +411,6 @@ async def push_data(req: SyncRequest, request: Request, user = Depends(verify_us
         if processed_count:
             accessible_ids_cache.clear()
             rights_cache.clear()
-            await log_event(db, "Data change", user, request.client.host, f"Successfully processed {processed_count} out of {len(req.entities)} objects.")
 
     if processed_count:
         await manager.broadcast({"event": "new_revision", "revision": new_rev})

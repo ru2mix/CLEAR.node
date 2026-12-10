@@ -75,7 +75,7 @@ async def clear_group_permissions(group_id: str, request: Request, user = Depend
         UPDATE Entities SET Revision = ? WHERE Id IN (
             WITH RECURSIVE children AS (
                 SELECT EntityId AS Id FROM EntityPermissions WHERE GroupId = ?
-                UNION ALL
+                UNION
                 SELECT e.Id FROM Entities e JOIN children c ON e.FolderId = c.Id
             )
             SELECT Id FROM children
@@ -120,7 +120,7 @@ async def set_permission(perm: PermissionSetReq, request: Request, user = Depend
         UPDATE Entities SET Revision = ? WHERE Id IN (
             WITH RECURSIVE children AS (
                 SELECT Id FROM Entities WHERE Id = ?
-                UNION ALL
+                UNION
                 SELECT e.Id FROM Entities e JOIN children c ON e.FolderId = c.Id
             )
             SELECT Id FROM children
@@ -171,7 +171,7 @@ async def save_group_permissions_bulk(
             UPDATE Entities SET Revision = ? WHERE Id IN (
                 WITH RECURSIVE children AS (
                     SELECT Id FROM Entities WHERE Id IN ({placeholders})
-                    UNION ALL
+                    UNION
                     SELECT e.Id FROM Entities e JOIN children c ON e.FolderId = c.Id
                 )
                 SELECT Id FROM children

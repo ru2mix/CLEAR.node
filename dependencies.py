@@ -44,15 +44,28 @@ async def verify_credentials(authorization: str, db: aiosqlite.Connection, auth_
             },
             follow_redirects=True,
         )
-    except httpx.RequestError as e:
-        print(f"\n[NETWORK ERROR] Failed to connect to central auth server: {e}\n")
-        raise HTTPException(401, "Central auth server unavailable") from e
+    except httpx.RequestError as error:
+        print(f"[NETWORK ERROR] Central auth request failed: {type(error).__name__}")
+        raise HTTPException(503, "Central auth server unavailable") from error
 
-    if resp.status_code != 200:
-        print(f"\n[AUTH ERROR] Central server returned {resp.status_code}: {resp.text}\n")
+    if resp.status_code in (401, 403):
+        print(f"[AUTH ERROR] Central server rejected the token ({resp.status_code})")
         raise HTTPException(401, "Invalid token from central auth")
+    if resp.status_code != 200:
+        print(f"[NETWORK ERROR] Central auth returned HTTP {resp.status_code}")
+        raise HTTPException(503, "Central auth server unavailable")
 
-    user_data = resp.json()
+    try:
+        user_data = resp.json()
+    except ValueError as error:
+        raise HTTPException(503, "Invalid response from central auth") from error
+    if not isinstance(user_data, dict):
+        raise HTTPException(503, "Invalid response from central auth")
+    for key in ("username", "email"):
+        value = user_data.get(key)
+        user_data[key] = value.strip() if isinstance(value, str) else ""
+    if not (user_data["username"] or user_data["email"]):
+        raise HTTPException(503, "Invalid response from central auth")
     user_data["is_local_token"] = False
     c = await db.execute("SELECT IsActive FROM Users WHERE Id = ?", (get_user_id(user_data),))
     row = await c.fetchone()

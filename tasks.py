@@ -1,5 +1,6 @@
 import asyncio
 
+from cache import accessible_ids_cache, rights_cache
 from database import connect_db
 from ws_router import manager
 
@@ -12,9 +13,24 @@ async def cleanup_once():
         row = await c.fetchone()
         retention_days = int(row[0]) if row else 30
 
+        # Expired folders still carry inherited permissions for descendants that survive this cleanup.
         c = await db.execute("""
-            SELECT Id FROM Entities
-            WHERE Deleted = 1 AND DeletedAt < datetime('now', 'localtime', ?)
+            WITH RECURSIVE
+            Expired(Id) AS (
+                SELECT Id FROM Entities
+                WHERE Deleted = 1 AND DeletedAt < datetime('now', 'localtime', ?)
+            ),
+            RequiredParents(Id) AS (
+                SELECT parent.Id
+                FROM Expired parent JOIN Entities child ON child.FolderId = parent.Id
+                WHERE NOT EXISTS (SELECT 1 FROM Expired WHERE Id = child.Id)
+                UNION
+                SELECT parent.Id
+                FROM RequiredParents kept JOIN Entities child ON child.Id = kept.Id
+                JOIN Expired parent ON parent.Id = child.FolderId
+            )
+            SELECT Id FROM Expired
+            WHERE NOT EXISTS (SELECT 1 FROM RequiredParents WHERE Id = Expired.Id)
         """, (f"-{retention_days} days",))
         deleted_ids = [row[0] for row in await c.fetchall()]
         if deleted_ids:
@@ -36,6 +52,8 @@ async def cleanup_once():
         await db.commit()
 
     if deleted_ids:
+        accessible_ids_cache.clear()
+        rights_cache.clear()
         await manager.broadcast({"event": "new_revision", "revision": new_revision})
         print(f"[CLEANUP] Окончательно удалено старых записей: {len(deleted_ids)}.")
     if audit_deleted:

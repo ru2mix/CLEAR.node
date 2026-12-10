@@ -2,13 +2,15 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, chdir, closing
 from pathlib import Path
 import asyncio
+import os
 import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from fastapi import FastAPI, WebSocketDisconnect
 from fastapi.testclient import TestClient
+from starlette.testclient import WebSocketDenialResponse
 import httpx
 
 import database
@@ -20,19 +22,28 @@ from routers import admin_groups, admin_system, admin_users, sync
 class CentralAuth:
     def __init__(self):
         self.revoked = {"expired-central-session"}
+        self.outages = {}
+        self.identities = {}
 
     async def get(self, url, *, headers, **options):
         username = headers["Authorization"].split()[-1]
+        if username in self.outages:
+            status = self.outages[username]
+            if status is None:
+                raise httpx.ConnectError("simulated outage", request=httpx.Request("GET", url))
+            return httpx.Response(status, json={"detail": "Temporary outage"})
         if username in self.revoked:
             return httpx.Response(401, json={"detail": "Session expired"})
-        return httpx.Response(200, json={"username": username, "email": f"{username}@example.invalid"})
+        identity = self.identities.get(username, {"username": username, "email": f"{username}@example.invalid"})
+        return httpx.Response(200, json=identity)
 
 
-class SyncTests(unittest.TestCase):
+class NodeTestCase(unittest.TestCase):
     def setUp(self):
         temp = Path(self.enterContext(TemporaryDirectory()))
         self.db_path = temp / "database.db"
         self.enterContext(patch.object(database, "DB_PATH", str(self.db_path)))
+        self.enterContext(patch.dict(os.environ, {"CLEAR_NODE_BOOTSTRAP_USER": "admin"}))
         self.addCleanup(sync.rights_cache.clear)
         self.addCleanup(sync.accessible_ids_cache.clear)
         self.addCleanup(sync.workspace_key_cache.clear)
@@ -51,7 +62,6 @@ class SyncTests(unittest.TestCase):
         self.client = self.enterContext(TestClient(app))
         self.admin = self.headers("admin")
         self.editor = self.headers("editor")
-        self.assertTrue(self.ok(self.client.get("/sync/my_rights", headers=self.admin))["is_superadmin"])
 
     def headers(self, token):
         return {"Authorization": f"Bearer {token}"}
@@ -82,6 +92,45 @@ class SyncTests(unittest.TestCase):
 
     def entries(self):
         return {entry["id"]: entry for entry in self.ok(self.client.get("/sync/pull", headers=self.admin))}
+
+class BootstrapTests(NodeTestCase):
+    def test_an_empty_node_requires_a_configured_admin(self):
+        with patch.dict(os.environ, {"CLEAR_NODE_BOOTSTRAP_USER": ""}):
+            response = self.client.get("/sync/my_rights", headers=self.admin)
+        self.assertEqual(response.status_code, 403, response.text)
+        with closing(sqlite3.connect(self.db_path)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM Users").fetchone()[0], 0)
+
+    def test_email_only_identity_can_bootstrap_and_malformed_identity_is_retryable(self):
+        self.central_auth.identities["admin"] = {"username": None, "email": "admin@example.invalid"}
+        self.central_auth.identities["editor"] = {"username": None}
+        unavailable = self.client.get("/sync/my_rights", headers=self.editor)
+        self.assertEqual(unavailable.status_code, 503)
+        with patch.dict(os.environ, {"CLEAR_NODE_BOOTSTRAP_USER": "admin@example.invalid"}):
+            self.assertTrue(self.ok(self.client.get("/sync/my_rights", headers=self.admin))["is_superadmin"])
+
+    def test_concurrent_first_requests_only_grant_the_named_admin(self):
+        response = self.client.get("/sync/my_rights", headers=self.editor)
+        self.assertEqual(response.status_code, 403, response.text)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            first = [pool.submit(self.client.get, "/sync/my_rights", headers=headers)
+                     for headers in (self.admin, self.editor, self.admin)]
+            replies = [request.result() for request in first]
+        for reply in (replies[0], replies[2]):
+            self.assertTrue(self.ok(reply)["is_superadmin"])
+        if replies[1].status_code == 200:
+            self.assertTrue(replies[1].json()["is_pending"])
+        else:
+            self.assertEqual(replies[1].status_code, 403, replies[1].text)
+        with closing(sqlite3.connect(self.db_path)) as db:
+            owners = db.execute("SELECT UserId FROM UserGroups WHERE GroupId = 'admin_group'").fetchall()
+            self.assertEqual(owners, [("admin",)])
+
+
+class SyncTests(NodeTestCase):
+    def setUp(self):
+        super().setUp()
+        self.assertTrue(self.ok(self.client.get("/sync/my_rights", headers=self.admin))["is_superadmin"])
 
     def test_auth_failure_and_invalid_sync_requests_have_distinct_statuses(self):
         missing = self.client.get("/sync/my_rights")
@@ -283,6 +332,117 @@ class SyncTests(unittest.TestCase):
         self.assertNotIn("old", self.entries())
         tombstones = self.ok(self.client.get("/sync/deleted", headers=self.admin))
         self.assertEqual([entry["id"] for entry in tombstones], ["old"])
+
+    def test_cleanup_retains_the_ancestors_of_live_restricted_records(self):
+        self.enable_editor()
+        self.push(self.admin, self.item("restricted"), self.item("nested", "restricted"),
+                  self.item("kept", "nested"))
+        self.set_permission("restricted", "user_group", "read")
+        self.push(self.admin, self.item("restricted", deleted=True), self.item("nested", deleted=True))
+
+        with closing(sqlite3.connect(self.db_path)) as db, db:
+            db.execute("UPDATE Entities SET DeletedAt = '2000-01-01 00:00:00' WHERE Deleted = 1")
+        asyncio.run(tasks.cleanup_once())
+        self.assertTrue(self.entries()["restricted"]["deleted"])
+        self.assertTrue(self.entries()["nested"]["deleted"])
+        self.assertFalse(self.entries()["kept"]["deleted"])
+        ids = self.ok(self.client.get("/sync/accessible_ids", headers=self.editor))
+        self.assertNotIn("kept", ids)
+        entries = self.ok(self.client.get("/sync/pull", headers=self.editor))
+        self.assertNotIn("kept", [entry["id"] for entry in entries])
+
+        self.push(self.admin, self.item("kept", deleted=True))
+        with closing(sqlite3.connect(self.db_path)) as db, db:
+            db.execute("UPDATE Entities SET DeletedAt = '2000-01-01 00:00:00' WHERE Deleted = 1")
+        asyncio.run(tasks.cleanup_once())
+        deleted = self.ok(self.client.get("/sync/deleted", headers=self.admin))
+        self.assertCountEqual([row["id"] for row in deleted], ["restricted", "nested", "kept"])
+
+    def test_legacy_orphans_require_admin_repair(self):
+        self.enable_editor()
+        self.push(self.admin, self.item("legacy"))
+        with closing(sqlite3.connect(self.db_path)) as db, db:
+            db.execute("UPDATE Entities SET FolderId = 'missing' WHERE Id = 'legacy'")
+        ids = self.ok(self.client.get("/sync/accessible_ids", headers=self.editor))
+        self.assertNotIn("legacy", ids)
+        entries = self.ok(self.client.get("/sync/pull", headers=self.editor))
+        self.assertNotIn("legacy", [entry["id"] for entry in entries])
+        self.assertEqual(self.push(self.editor, self.item("legacy"))["conflicts"], ["legacy"])
+        self.assertEqual(self.push(self.admin, self.item("legacy"))["conflicts"], [])
+        self.assertIn("legacy", self.ok(self.client.get("/sync/accessible_ids", headers=self.editor)))
+
+    def test_admin_writes_require_existing_parents_without_cycles(self):
+        result = self.push(self.admin, self.item("child", "parent"), self.item("parent"))
+        self.assertEqual(result["conflicts"], [])
+        bad = self.push(self.admin, self.item("parent", "child"), self.item("orphan", "unknown"))
+        self.assertEqual(bad["conflicts"], ["parent", "orphan"])
+        self.assertEqual(bad["new_revision"], result["new_revision"])
+        with closing(sqlite3.connect(self.db_path)) as db, db:
+            db.execute("UPDATE Entities SET FolderId = 'child' WHERE Id = 'parent'")
+        self.set_permission("parent", "user_group", "read")
+        self.assertEqual(self.push(self.admin, self.item("parent"))["conflicts"], [])
+
+    def test_auth_outages_are_retryable(self):
+        for status in (None, 429, 500, 503):
+            with self.subTest(status=status):
+                self.central_auth.outages["admin"] = status
+                response = self.client.get("/sync/revision", headers=self.admin)
+                self.assertEqual(response.status_code, 503, response.text)
+
+        with self.assertRaises(WebSocketDenialResponse) as error:
+            with self.client.websocket_connect("/ws", headers=self.admin):
+                self.fail("A connection was accepted during an auth outage")
+        self.assertEqual(error.exception.status_code, 503)
+        self.central_auth.outages.clear()
+        self.ok(self.client.get("/sync/revision", headers=self.admin))
+
+    def test_websocket_outage_requests_a_retry_without_rejecting_the_token(self):
+        self.enable_editor()
+        with self.client.websocket_connect("/ws", headers=self.admin) as ws:
+            self.central_auth.outages["admin"] = 503
+            self.push(self.editor, self.item("notify"))
+            with self.assertRaises(WebSocketDisconnect) as error:
+                ws.receive_json()
+            self.assertEqual(error.exception.code, 1013)
+        self.central_auth.outages.clear()
+        self.ok(self.client.get("/sync/revision", headers=self.admin))
+
+    def test_push_rolls_back_if_its_audit_entry_cannot_be_written(self):
+        item = self.item("atomic")
+        with patch.object(sync, "log_event", AsyncMock(side_effect=RuntimeError("simulated audit failure"))), \
+                 patch.object(sync.manager, "broadcast", AsyncMock()) as broadcast:
+            response = self.client.post("/sync/push", headers=self.admin, json={"entities": [item]})
+            self.assertEqual(response.status_code, 500, response.text)
+            broadcast.assert_not_called()
+        self.assertNotIn("atomic", self.entries())
+        self.assertEqual(self.ok(self.client.get("/sync/revision", headers=self.admin))["revision"], 0)
+        self.assertEqual(self.push(self.admin, item)["conflicts"], [])
+
+    def test_wipe_sets_retention_and_notifies_data_and_admin_subscribers(self):
+        self.push(self.admin, self.item("first"), self.item("second"))
+        with patch.object(sync.manager, "broadcast", AsyncMock()) as broadcast:
+            self.ok(self.client.delete("/admin/wipe", headers=self.admin))
+        self.assertEqual([call.args[0]["event"] for call in broadcast.await_args_list],
+                         ["new_revision", "admin_revision"])
+        revision = self.ok(self.client.get("/sync/revision", headers=self.admin))["revision"]
+        self.assertEqual(broadcast.await_args_list[0].args[0]["revision"], revision)
+        with closing(sqlite3.connect(self.db_path)) as db, db:
+            self.assertEqual(db.execute("SELECT Deleted FROM Entities WHERE Id = 'root'").fetchone(), (0,))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM Entities WHERE Deleted = 1 AND DeletedAt IS NOT NULL").fetchone(), (2,))
+            db.execute("UPDATE Entities SET DeletedAt = '2000-01-01 00:00:00' WHERE Deleted = 1")
+        asyncio.run(tasks.cleanup_once())
+        self.assertNotIn("first", self.entries())
+        self.assertNotIn("second", self.entries())
+
+    def test_upgrade_fills_the_retention_timestamp_for_legacy_wipes(self):
+        self.push(self.admin, self.item("legacy-wipe", deleted=True))
+        with closing(sqlite3.connect(self.db_path)) as db, db:
+            db.execute("UPDATE Entities SET DeletedAt = NULL WHERE Id = 'legacy-wipe'")
+        with chdir(self.db_path.parent):
+            asyncio.run(database.init_db())
+        with closing(sqlite3.connect(self.db_path)) as db:
+            timestamp = db.execute("SELECT DeletedAt FROM Entities WHERE Id = 'legacy-wipe'").fetchone()[0]
+        self.assertIsNotNone(timestamp)
 
 
 if __name__ == "__main__":

@@ -128,17 +128,26 @@ async def save_settings(settings: ServerSettingsReq, request: Request, user = De
 
 @router.delete("/wipe")
 async def wipe_database(request: Request, user = Depends(require_superadmin), db: aiosqlite.Connection = Depends(get_db)):
-    c = await db.cursor()
-    await c.execute("UPDATE DbVersion SET Revision = Revision + 1")
-    await c.execute("UPDATE Entities SET Deleted = 1, EncryptedData = '', Revision = (SELECT Revision FROM DbVersion LIMIT 1)")
-
+    await db.execute("BEGIN IMMEDIATE")
+    await db.execute("UPDATE DbVersion SET Revision = Revision + 1, AdminRevision = AdminRevision + 1")
+    c = await db.execute("SELECT Revision, AdminRevision FROM DbVersion LIMIT 1")
+    revision, admin_revision = await c.fetchone()
+    await db.execute("""
+        UPDATE Entities
+        SET Deleted = 1, EncryptedData = '', Revision = ?,
+            DeletedAt = CASE WHEN Deleted = 1 THEN COALESCE(DeletedAt, datetime('now', 'localtime'))
+                             ELSE datetime('now', 'localtime') END
+        WHERE Id <> 'root'
+    """, (revision,))
+    await db.execute("UPDATE Entities SET FolderId = '', Deleted = 0, EncryptedData = '', DeletedAt = NULL WHERE Id = 'root'")
+    await log_event(db, "Удаление", user, request.client.host,
+                    "ВНИМАНИЕ: ПРОИЗВЕДЕНА ПОЛНАЯ ОЧИСТКА ВСЕХ ДАННЫХ СЕРВЕРА!", commit=False)
     await db.commit()
-    new_admin_rev = await increment_admin_revision(db)
-    await manager.broadcast({"event": "admin_revision", "revision": new_admin_rev})
 
-    await log_event(db, "Удаление", user, request.client.host, "ВНИМАНИЕ: ПРОИЗВЕДЕНА ПОЛНАЯ ОЧИСТКА ВСЕХ ДАННЫХ СЕРВЕРА!")
     accessible_ids_cache.clear()
     rights_cache.clear()
+    await manager.broadcast({"event": "new_revision", "revision": revision})
+    await manager.broadcast({"event": "admin_revision", "revision": admin_revision})
     return {"status": "ok"}
 
 @router.get("/auditlog")

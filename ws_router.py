@@ -55,7 +55,9 @@ async def may_receive_updates(websocket):
     async with connect_db() as db:
         try:
             user = await verify_credentials(authorization, db, websocket.app.state.auth_client)
-        except HTTPException:
+        except HTTPException as error:
+            if error.status_code == 503:
+                raise
             return False
         c = await db.execute("SELECT IsApproved, IsActive FROM Users WHERE Id = ?", (get_user_id(user),))
         row = await c.fetchone()
@@ -70,7 +72,12 @@ async def wait_for_disconnect(websocket):
 async def send_updates(websocket, notifications):
     while True:
         messages = await notifications.receive()
-        if not await may_receive_updates(websocket):
+        try:
+            allowed = await may_receive_updates(websocket)
+        except HTTPException:
+            await websocket.close(code=1013)
+            return
+        if not allowed:
             await websocket.close(code=1008)
             return
         for message in messages:
